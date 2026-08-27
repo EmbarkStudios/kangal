@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -37,6 +38,16 @@ const (
 	controllerAgentName = "kangal"
 	falseString         = "false"
 	trueString          = "true"
+
+	// loadTestFinalizer keeps a deleted LoadTest resource around until its
+	// namespace has terminated, so the master pod can still persist its
+	// final report — the proxy rejects reports for loadtests that no longer
+	// exist.
+	loadTestFinalizer = "kangal.hellofresh.com/loadtest-cleanup"
+
+	// finalizerRequeueInterval is how often a terminating namespace is
+	// re-checked while the finalizer is held.
+	finalizerRequeueInterval = 5 * time.Second
 )
 
 // MetricsReporter used to interface with the metrics configurations
@@ -351,6 +362,20 @@ func (c *Controller) syncHandler(key string) error {
 	// copy object before mutate it
 	loadTest := loadTestFromCache.DeepCopy()
 
+	// A deleted loadtest is torn down by the finalizer, which keeps the
+	// LoadTest resource around until its namespace is gone.
+	if loadTest.DeletionTimestamp != nil {
+		return c.finalizeLoadTest(ctx, key, loadTest, logger)
+	}
+
+	if !slices.Contains(loadTest.Finalizers, loadTestFinalizer) {
+		loadTest.Finalizers = append(loadTest.Finalizers, loadTestFinalizer)
+		// The resulting update event re-queues the loadtest, so the rest of
+		// the sync runs on the next pass.
+		_, err := c.kangalClientSet.KangalV1().LoadTests().Update(ctx, loadTest, metaV1.UpdateOptions{})
+		return err
+	}
+
 	// get report url
 	var reportURL string
 	if c.cfg.KangalProxyURL != "" {
@@ -479,6 +504,60 @@ func (c *Controller) updateLoadTestStatus(ctx context.Context, key string, loadT
 
 		logger.Debug("Status updated", zap.Any("status", loadTest.Status))
 	}
+}
+
+// finalizeLoadTest tears down a deleted loadtest. Deleting the LoadTest
+// resource would garbage-collect the namespace, but only once the resource
+// itself is gone — too early for the master pod, which persists its final
+// report while shutting down. So the namespace is deleted here instead and
+// the finalizer held until it has terminated, keeping the LoadTest resource
+// alive for as long as the pods it owns.
+func (c *Controller) finalizeLoadTest(ctx context.Context, key string, loadTest *loadTestV1.LoadTest, logger *zap.Logger) error {
+	if !slices.Contains(loadTest.Finalizers, loadTestFinalizer) {
+		return nil
+	}
+
+	if namespace := loadTest.Status.Namespace; namespace != "" {
+		ns, err := c.kubeClientSet.CoreV1().Namespaces().Get(ctx, namespace, metaV1.GetOptions{})
+		switch {
+		case errors.IsNotFound(err):
+			// Terminated; fall through and release the finalizer.
+		case err != nil:
+			return err
+		default:
+			if ns.DeletionTimestamp == nil {
+				err = c.kubeClientSet.CoreV1().Namespaces().Delete(ctx, namespace, metaV1.DeleteOptions{})
+				if errors.IsForbidden(err) {
+					// Without permission to delete namespaces the finalizer
+					// could never be released, so give up on it rather than
+					// leave every deleted loadtest stuck terminating.
+					logger.Error("Not allowed to delete loadtest namespace, releasing finalizer without waiting for teardown",
+						zap.String("namespace", namespace), zap.Error(err))
+					return c.releaseFinalizer(ctx, loadTest)
+				}
+				if err != nil && !errors.IsNotFound(err) {
+					return err
+				}
+			}
+			// Still terminating: the window in which the master persists its
+			// final report. Check again shortly.
+			c.workQueue.AddAfter(key, finalizerRequeueInterval)
+			return nil
+		}
+	}
+
+	return c.releaseFinalizer(ctx, loadTest)
+}
+
+func (c *Controller) releaseFinalizer(ctx context.Context, loadTest *loadTestV1.LoadTest) error {
+	loadTest.Finalizers = slices.DeleteFunc(loadTest.Finalizers, func(f string) bool {
+		return f == loadTestFinalizer
+	})
+	_, err := c.kangalClientSet.KangalV1().LoadTests().Update(ctx, loadTest, metaV1.UpdateOptions{})
+	if errors.IsNotFound(err) {
+		return nil
+	}
+	return err
 }
 
 // checkOrCreateNamespace checks if a namespace has been created and if not deletes it
